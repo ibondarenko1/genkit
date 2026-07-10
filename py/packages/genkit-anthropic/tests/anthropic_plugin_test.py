@@ -19,6 +19,7 @@
 import asyncio
 import queue
 import threading
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -206,6 +207,51 @@ def test_get_model_info_unknown() -> None:
     assert info.supports is not None
     assert info.supports.multiturn is True
     assert info.supports.tools is True
+
+
+_ANTHROPIC_CONFIG_KEYS = {
+    'apiKey',
+    'apiVersion',
+    'betas',
+    'maxOutputTokens',
+    'tool_choice',
+    'metadata',
+    'thinking',
+    'output_config',
+}
+
+
+def _custom_options(action_metadata: object) -> dict[str, Any]:
+    metadata = cast(dict[str, Any], action_metadata)
+    model_metadata = cast(dict[str, Any], metadata['model'])
+    return cast(dict[str, Any], model_metadata['customOptions'])
+
+
+@pytest.mark.asyncio
+async def test_resolve_advertises_anthropic_config() -> None:
+    """resolve() metadata customOptions reflects the typed AnthropicConfig."""
+    plugin = Anthropic(api_key='test-key')
+
+    action = await plugin.resolve(ActionKind.MODEL, 'anthropic/claude-sonnet-4')
+
+    assert action is not None
+    custom_options = _custom_options(action.metadata)
+    properties = set(custom_options['properties'].keys())
+    assert _ANTHROPIC_CONFIG_KEYS <= properties
+
+
+@pytest.mark.asyncio
+async def test_list_actions_advertises_anthropic_config() -> None:
+    """list_actions() customOptions reflects the typed AnthropicConfig."""
+    plugin = Anthropic(api_key='test-key')
+
+    actions = await plugin.list_actions()
+
+    assert actions
+    for action in actions:
+        custom_options = _custom_options(action.metadata)
+        properties = set(custom_options['properties'].keys())
+        assert _ANTHROPIC_CONFIG_KEYS <= properties
 
 
 def _create_sample_request() -> ModelRequest:
