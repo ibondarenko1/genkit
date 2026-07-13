@@ -25,14 +25,18 @@ See:
 """
 
 import json
+import time
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import structlog
-from anthropic import AsyncAnthropic
+from anthropic import APIError, AsyncAnthropic
 from anthropic.types import Message as AnthropicMessage
 
 from genkit import (
+    ErrorResponseMetadata,
     FinishReason,
+    GenkitError,
     MediaPart,
     Message,
     ModelRequest,
@@ -47,7 +51,7 @@ from genkit import (
     ToolResponsePart,
 )
 from genkit.model import get_basic_usage_stats
-from genkit.plugin_api import ActionRunContext
+from genkit.plugin_api import ActionRunContext, StatusName
 from genkit_anthropic.model_info import get_model_info
 from genkit_anthropic.utils import (
     build_cache_usage,
@@ -59,6 +63,63 @@ from genkit_anthropic.utils import (
 logger = structlog.get_logger(__name__)
 
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
+
+_ANTHROPIC_STATUS_MAP: dict[int, StatusName] = {
+    400: 'INVALID_ARGUMENT',
+    401: 'UNAUTHENTICATED',
+    403: 'PERMISSION_DENIED',
+    429: 'RESOURCE_EXHAUSTED',
+    500: 'INTERNAL',
+    503: 'UNAVAILABLE',
+    529: 'UNAVAILABLE',
+}
+
+
+def _parse_retry_after_ms(value: str) -> float | None:
+    """Parse an HTTP Retry-After value into milliseconds.
+
+    Supports both delay-seconds and HTTP-date values, matching the
+    JavaScript Anthropic adapter.
+    """
+    value = value.strip()
+    if not value:
+        return None
+
+    try:
+        seconds = float(value)
+    except ValueError:
+        pass
+    else:
+        if seconds >= 0:
+            return seconds * 1000
+
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at is None:
+            return None
+        retry_at_ms = retry_at.timestamp() * 1000
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return max(0.0, retry_at_ms - time.time() * 1000)
+
+
+def _from_anthropic_error(error: APIError) -> GenkitError:
+    """Convert an Anthropic SDK error to its Genkit equivalent."""
+    status_code = getattr(error, 'status_code', None)
+    status = _ANTHROPIC_STATUS_MAP.get(status_code, 'UNKNOWN') if isinstance(status_code, int) else 'UNKNOWN'
+
+    response = getattr(error, 'response', None)
+    retry_after_header = response.headers.get('retry-after') if response is not None else None
+    retry_after_ms = _parse_retry_after_ms(retry_after_header) if retry_after_header else None
+    response_metadata: ErrorResponseMetadata | None = None
+    if retry_after_ms is not None:
+        response_metadata = {'retry_after_ms': retry_after_ms}
+
+    return GenkitError(
+        status=status,
+        message=error.message,
+        response_metadata=response_metadata,
+    )
 
 
 def _to_anthropic_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -123,11 +184,14 @@ class AnthropicModel:
 
         logger.debug('Anthropic generate request', model=self.model_name, streaming=bool(streaming))
 
-        if streaming:
-            assert ctx is not None  # streaming requires ctx
-            response = await self._generate_streaming(params, ctx)
-        else:
-            response = await self.client.messages.create(**params)
+        try:
+            if streaming:
+                assert ctx is not None  # streaming requires ctx
+                response = await self._generate_streaming(params, ctx)
+            else:
+                response = await self.client.messages.create(**params)
+        except APIError as error:
+            raise _from_anthropic_error(error) from error
 
         logger.debug(
             'Anthropic raw API response',
